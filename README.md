@@ -28,7 +28,7 @@ with the device model registry from
 ## Requirements
 
 - Homebridge 2.x
-- Node.js 22.12+ (22.x) or 24.x
+- Node.js 22.12+ (22.x) or 24.x (Node versions outside 22.12+ and 24.x are unsupported)
 - A supported Philips air purifier or fan on your local network that speaks the
   CoAP API (port 5683)
 
@@ -79,7 +79,9 @@ real hardware:
 - Beep is a boolean stored as **0 / 100**, not 0 / 1.
 - Speed 5 is Turbo — it is not a separate mode.
 
-Status subscriptions renew at the device’s advertised Max-Age, using the same encrypted session. Unchanged renewal snapshots keep the connection fresh without duplicate HomeKit updates. A failed renewal still triggers bounded reconnects; endpoint reachability alone does not count as fresh status.
+Status subscriptions renew at the device’s advertised Max-Age, using the same encrypted session. Unchanged renewal snapshots keep the connection fresh without duplicate HomeKit updates.
+
+Some models stop pushing status updates (and stop answering Observe renewals) while switched off in standby. When a device with a cached status goes quiet on Observe, the plugin keeps it available and controllable in HomeKit—showing the last known state until status updates resume—and verifies reachability via CoAP sync on reconnect. HomeKit **No Response** therefore means CoAP sync failed and the device is genuinely unreachable.
 
 The device API uses non-confirmable CoAP messages, which have no retransmission, so
 a dropped packet is normal. The plugin retries with backoff rather than treating a

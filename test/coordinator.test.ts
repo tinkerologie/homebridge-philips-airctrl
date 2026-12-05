@@ -1,6 +1,7 @@
 import type { Logging } from 'homebridge'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type PhilipsCoapClient, type StatusSnapshot } from '../src/airctrl/client.js'
+import { CoapTimeoutError } from '../src/airctrl/coap/socket.js'
 import { DeviceCoordinator } from '../src/device/coordinator.js'
 
 function logging() {
@@ -832,5 +833,278 @@ describe('DeviceCoordinator', () => {
     expect(replacement.close).toHaveBeenCalledOnce()
     expect(coordinator.listenerCount('availability')).toBe(0)
     expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each([
+    [
+      'observe timeout',
+      new CoapTimeoutError('CoAP observe timeout after 10000ms for /sys/dev/status'),
+    ],
+    ['status content timeout', new CoapTimeoutError('CoAP status content timeout')],
+  ])(
+    'enters quiet recovery on %s with cached status without marking unavailable',
+    async (_label, timeoutError) => {
+      vi.useFakeTimers()
+      const first = controlledClient({ pwr: '0' }, 60)
+      const replacement = controlledClient({ pwr: '0' }, 60, true)
+      const reconnectClient = vi.fn().mockResolvedValue(replacement)
+      const log = logging()
+      const coordinator = new DeviceCoordinator(first, log, '192.0.2.1', reconnectClient)
+      const availability: boolean[] = []
+      coordinator.on('availability', (value) => availability.push(value))
+
+      await coordinator.start()
+      first.fail(timeoutError)
+      await flush()
+
+      expect(coordinator.available).toBe(true)
+      expect(coordinator.status).toEqual({ pwr: '0' })
+      expect(availability).toEqual([true])
+      expect(log.warn).toHaveBeenCalledOnce()
+      expect(log.warn).toHaveBeenCalledWith(
+        expect.stringContaining(
+          'status updates stopped; device may be in standby, verifying reachability',
+        ),
+      )
+      expect(log.error).not.toHaveBeenCalled()
+
+      await vi.advanceTimersByTimeAsync(4_999)
+      expect(reconnectClient).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      await flush()
+
+      expect(reconnectClient).toHaveBeenCalledOnce()
+      expect(replacement.connect).toHaveBeenCalledOnce()
+      expect(replacement.observe).toHaveBeenCalledOnce()
+      expect(replacement.close).not.toHaveBeenCalled()
+      expect(coordinator.available).toBe(true)
+      expect(coordinator.status).toEqual({ pwr: '0' })
+      coordinator.shutdown()
+    },
+  )
+
+  it('retains quiet recovery at debug level across repeated replacement Observe timeouts', async () => {
+    vi.useFakeTimers()
+    const first = controlledClient({ pwr: '0' }, 60)
+    const second = controlledClient({ pwr: '0' }, 60, true)
+    const third = controlledClient({ pwr: '0' }, 60, true)
+    const reconnectClient = vi.fn().mockResolvedValueOnce(second).mockResolvedValueOnce(third)
+    const log = logging()
+    const coordinator = new DeviceCoordinator(first, log, '192.0.2.1', reconnectClient)
+
+    await coordinator.start()
+    first.fail(new CoapTimeoutError('CoAP observe timeout after 10000ms for /sys/dev/status'))
+    await flush()
+
+    await vi.advanceTimersByTimeAsync(5_000)
+    await flush()
+    expect(reconnectClient).toHaveBeenCalledTimes(1)
+
+    second.fail(new CoapTimeoutError('CoAP observe timeout after 8000ms for /sys/dev/status'))
+    await flush()
+
+    expect(coordinator.available).toBe(true)
+    expect(coordinator.status).toEqual({ pwr: '0' })
+    expect(log.warn).toHaveBeenCalledOnce()
+    expect(log.error).not.toHaveBeenCalled()
+    expect(log.debug).toHaveBeenCalledWith(
+      expect.stringContaining('observation timeout during quiet recovery'),
+    )
+    expect(second.close).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(9_999)
+    expect(reconnectClient).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    await flush()
+    expect(reconnectClient).toHaveBeenCalledTimes(2)
+    expect(coordinator.available).toBe(true)
+    coordinator.shutdown()
+  })
+
+  it('marks unavailable when replacement sync fails during quiet recovery and recovers when sync answers again', async () => {
+    vi.useFakeTimers()
+    const first = controlledClient({ pwr: '0' }, 2)
+    const unreachable = controlledClient({ pwr: '0' }, 2, true)
+    unreachable.connect.mockRejectedValueOnce(new Error('sync timeout'))
+    const reachable = controlledClient({ pwr: '0' }, 2, true)
+    const reconnectClient = vi
+      .fn()
+      .mockResolvedValueOnce(unreachable)
+      .mockResolvedValueOnce(reachable)
+    const log = logging()
+    const coordinator = new DeviceCoordinator(first, log, '192.0.2.1', reconnectClient)
+    const availability: boolean[] = []
+    coordinator.on('availability', (value) => availability.push(value))
+
+    await coordinator.start()
+    first.fail(new CoapTimeoutError('CoAP observe timeout after 10000ms for /sys/dev/status'))
+    await flush()
+
+    await vi.advanceTimersByTimeAsync(5_000)
+    await flush()
+    expect(coordinator.available).toBe(false)
+    expect(availability).toEqual([true, false])
+    expect(log.error).toHaveBeenCalledWith(expect.stringContaining('reconnect failed'))
+    expect(unreachable.close).toHaveBeenCalledOnce()
+
+    await vi.advanceTimersByTimeAsync(10_000)
+    await flush()
+    expect(coordinator.available).toBe(true)
+    expect(availability).toEqual([true, false, true])
+    expect(coordinator.status).toEqual({ pwr: '0' })
+
+    // Short maxAgeS watchdog must not fire while quiet recovery is waiting for Observe.
+    await vi.advanceTimersByTimeAsync(6_000)
+    expect(coordinator.available).toBe(true)
+
+    reachable.push({ pwr: '1' }, 60)
+    await flush()
+    expect(coordinator.status).toEqual({ pwr: '1' })
+    expect(log.info).toHaveBeenCalledWith(expect.stringContaining('status updates resumed'))
+    coordinator.shutdown()
+  })
+
+  it('clears quiet recovery, resets backoff, and forces emit when fresh status arrives', async () => {
+    vi.useFakeTimers()
+    const status = { pwr: '0' }
+    const first = controlledClient(status, 60)
+    const second = controlledClient(status, 60, true)
+    const third = controlledClient(status, 60, true)
+    const reconnectClient = vi.fn().mockResolvedValueOnce(second).mockResolvedValueOnce(third)
+    const log = logging()
+    const coordinator = new DeviceCoordinator(first, log, '192.0.2.1', reconnectClient)
+    const statuses: Record<string, unknown>[] = []
+    coordinator.on('status', (value) => statuses.push(value))
+
+    await coordinator.start()
+    first.fail(new CoapTimeoutError('CoAP observe timeout after 10000ms for /sys/dev/status'))
+    await flush()
+
+    await vi.advanceTimersByTimeAsync(5_000)
+    await flush()
+    second.fail(new CoapTimeoutError('CoAP observe timeout after 8000ms for /sys/dev/status'))
+    await flush()
+
+    await vi.advanceTimersByTimeAsync(10_000)
+    await flush()
+    // Push identical status; quiet recovery must force this first snapshot to emit.
+    third.push({ pwr: '0' }, 60)
+    await flush()
+
+    expect(statuses).toEqual([{ pwr: '0' }, { pwr: '0' }])
+    expect(log.info).toHaveBeenCalledWith(expect.stringContaining('status updates resumed'))
+    expect(coordinator.nextBackoffMs()).toBe(5_000)
+
+    // Subsequent identical push is deduplicated again.
+    third.push({ pwr: '0' }, 60)
+    await flush()
+    expect(statuses).toEqual([{ pwr: '0' }, { pwr: '0' }])
+    coordinator.shutdown()
+  })
+
+  it('brings pending reconnect forward only on successful setControl during quiet recovery', async () => {
+    vi.useFakeTimers()
+    const first = controlledClient({ pwr: '0' }, 60)
+    const second = controlledClient({ pwr: '0' }, 60, true)
+    const third = controlledClient({ pwr: '1' }, 60)
+    const reconnectClient = vi.fn().mockResolvedValueOnce(second).mockResolvedValueOnce(third)
+    const coordinator = new DeviceCoordinator(first, logging(), '192.0.2.1', reconnectClient)
+
+    await coordinator.start()
+    first.fail(new CoapTimeoutError('CoAP observe timeout after 10000ms for /sys/dev/status'))
+    await flush()
+
+    await vi.advanceTimersByTimeAsync(5_000)
+    await flush()
+    second.fail(new CoapTimeoutError('CoAP observe timeout after 8000ms for /sys/dev/status'))
+    await flush()
+    // Pending reconnect is now scheduled at 10_000ms.
+
+    second.setControl.mockResolvedValueOnce(false)
+    await expect(coordinator.setControl({ pwr: '1' })).resolves.toBe(false)
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(reconnectClient).toHaveBeenCalledTimes(1)
+
+    // Now succeed on setControl: backoff resets and reconnect moves to 5_000ms from now.
+    second.setControl.mockResolvedValueOnce(true)
+    await expect(coordinator.setControl({ pwr: '1' })).resolves.toBe(true)
+    await vi.advanceTimersByTimeAsync(4_999)
+    expect(reconnectClient).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    await flush()
+
+    expect(reconnectClient).toHaveBeenCalledTimes(2)
+    expect(coordinator.status).toEqual({ pwr: '1' })
+    coordinator.shutdown()
+  })
+
+  it('does not start a duplicate reconnect on setControl while reconnect is already in progress', async () => {
+    vi.useFakeTimers()
+    const first = controlledClient({ pwr: '0' }, 60)
+    const second = controlledClient({ pwr: '0' }, 60, true)
+    let resolveConnect!: () => void
+    second.connect.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveConnect = resolve
+        }),
+    )
+    const reconnectClient = vi.fn().mockResolvedValue(second)
+    const coordinator = new DeviceCoordinator(first, logging(), '192.0.2.1', reconnectClient)
+
+    await coordinator.start()
+    first.fail(new CoapTimeoutError('CoAP observe timeout after 10000ms for /sys/dev/status'))
+    await flush()
+
+    await vi.advanceTimersByTimeAsync(5_000)
+    await flush()
+    expect(reconnectClient).toHaveBeenCalledTimes(1)
+
+    await expect(coordinator.setControl({ pwr: '1' })).resolves.toBe(true)
+    resolveConnect()
+    await flush()
+    expect(reconnectClient).toHaveBeenCalledTimes(1)
+    coordinator.shutdown()
+  })
+
+  it('still marks unavailable on startup CoapTimeoutError, non-timeout errors, and stream end', async () => {
+    vi.useFakeTimers()
+    const startupDevice = controlledClient({ pwr: '1' }, 60, true)
+    const startupLog = logging()
+    const startupCoordinator = new DeviceCoordinator(startupDevice, startupLog, '192.0.2.1')
+    const starting = startupCoordinator.start()
+    const rejected = expect(starting).rejects.toThrow('CoAP observe timeout')
+    await flush()
+    startupDevice.fail(
+      new CoapTimeoutError('CoAP observe timeout after 8000ms for /sys/dev/status'),
+    )
+    await rejected
+    expect(startupCoordinator.available).toBe(false)
+    expect(startupLog.error).toHaveBeenCalledWith(expect.stringContaining('observation failed'))
+    startupCoordinator.shutdown()
+
+    const device = controlledClient({ pwr: '1' }, 60)
+    const log = logging()
+    const coordinator = new DeviceCoordinator(device, log, '192.0.2.1')
+    await coordinator.start()
+    device.finish()
+    await flush()
+    expect(coordinator.available).toBe(false)
+    expect(log.error).toHaveBeenCalledWith(expect.stringContaining('observation ended'))
+    coordinator.shutdown()
+
+    const nonTimeoutDevice = controlledClient({ pwr: '1' }, 60)
+    const nonTimeoutLog = logging()
+    const nonTimeoutCoordinator = new DeviceCoordinator(
+      nonTimeoutDevice,
+      nonTimeoutLog,
+      '192.0.2.1',
+    )
+    await nonTimeoutCoordinator.start()
+    nonTimeoutDevice.fail(new Error('decrypt failed'))
+    await flush()
+    expect(nonTimeoutCoordinator.available).toBe(false)
+    expect(nonTimeoutLog.error).toHaveBeenCalledWith(expect.stringContaining('decrypt failed'))
+    nonTimeoutCoordinator.shutdown()
   })
 })

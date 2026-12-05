@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events'
 import type { Logging } from 'homebridge'
 import type { PhilipsCoapClient, StatusSnapshot } from '../airctrl/client.js'
+import { CoapTimeoutError } from '../airctrl/coap/socket.js'
 import type { DeviceStatus } from '../airctrl/schema.js'
 
 export interface DeviceCoordinatorOptions {
@@ -29,6 +30,7 @@ export class DeviceCoordinator extends EventEmitter {
   private watchdog: ReturnType<typeof setTimeout> | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private reconnecting = false
+  private quietRecovery = false
   private initialStatusNudgeTimer: ReturnType<typeof setTimeout> | null = null
   private awaitingFreshStatus = false
   private initialStatusNudgesSent = 0
@@ -129,7 +131,7 @@ export class DeviceCoordinator extends EventEmitter {
     if (this.isAvailable) return
     this.isAvailable = true
     // A quiet bootstrap still needs a bounded liveness check before its first push.
-    this.armWatchdog()
+    if (!this.quietRecovery) this.armWatchdog()
     this.forceNextStatus = this.lastStatus !== null
     this.log.info(message)
     this.safeEmit('availability', true)
@@ -153,7 +155,16 @@ export class DeviceCoordinator extends EventEmitter {
   }
 
   async setControl(values: Record<string, unknown>): Promise<boolean> {
-    return this.client.setControl(values)
+    const accepted = await this.client.setControl(values)
+    if (accepted && this.quietRecovery && !this.shuttingDown && !this.reconnecting) {
+      this.resetBackoff()
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer)
+        this.reconnectTimer = null
+      }
+      this.scheduleReconnect()
+    }
+    return accepted
   }
 
   shutdown(): void {
@@ -163,6 +174,7 @@ export class DeviceCoordinator extends EventEmitter {
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
     this.clearInitialStatusNudge()
     this.awaitingFreshStatus = false
+    this.quietRecovery = false
     this.initialStatusNudgesSent = 0
     this.watchdog = null
     this.reconnectTimer = null
@@ -295,11 +307,18 @@ export class DeviceCoordinator extends EventEmitter {
           }
           if (abort.signal.aborted || this.shuttingDown) return
           const snapshot = result.value
-          const recovered = this.reconnectTimer !== null || this.reconnecting
+          const wasQuiet = this.quietRecovery
+          const recovered = this.reconnectTimer !== null || this.reconnecting || wasQuiet
+          this.quietRecovery = false
           if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
           this.reconnectTimer = null
           if (recovered) this.resetBackoff()
-          this.markAvailable(recovered ? `${this.host} Reconnected` : undefined)
+          if (wasQuiet) {
+            this.forceNextStatus = this.lastStatus !== null
+            this.log.info(`${this.host} status updates resumed`)
+          } else {
+            this.markAvailable(recovered ? `${this.host} Reconnected` : undefined)
+          }
           if (snapshot.source === 'registration') {
             this.log.debug(
               `${this.host} Observe registration snapshot (Max-Age ${snapshot.maxAge}s)`,
@@ -311,6 +330,21 @@ export class DeviceCoordinator extends EventEmitter {
       } catch (error) {
         if (abort.signal.aborted || this.shuttingDown) return
         rejectReady(error)
+        if (error instanceof CoapTimeoutError && this.lastStatus !== null) {
+          if (!this.quietRecovery) {
+            this.quietRecovery = true
+            this.log.warn(
+              `${this.host} status updates stopped; device may be in standby, verifying reachability`,
+            )
+          } else {
+            this.log.debug(
+              `${this.host} observation timeout during quiet recovery: ${String(error)}`,
+            )
+          }
+          this.scheduleReconnect()
+          return
+        }
+        this.quietRecovery = false
         this.log.error(`${this.host} observation failed: ${String(error)}`)
         this.markUnavailable(error instanceof Error ? error.message : String(error))
         this.scheduleReconnect()
@@ -407,6 +441,12 @@ export class DeviceCoordinator extends EventEmitter {
         this.markAvailable(`${this.host} Reconnected; waiting for initial status`)
         this.resetBackoff()
         this.beginFreshObservation()
+        return
+      }
+
+      if (this.quietRecovery && this.lastStatus !== null) {
+        this.markAvailable(`${this.host} Reconnected`)
+        void this.beginObserving().catch(() => {})
         return
       }
 
