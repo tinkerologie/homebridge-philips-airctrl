@@ -12,11 +12,12 @@ this file has no `## [x.y.z]` section for the version being released.
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-05
+
 ### Fixed
 
+- Keep a standby purifier that still answers CoAP sync available and controllable in HomeKit while Observe status updates are quiet, and expedite reconnect after a successful control write so status updates resume promptly (issue #81).
 - Use patched minimatch tooling and enforce aggregate CI validation.
-
-### Added
 
 ### Changed
 
@@ -31,10 +32,6 @@ this file has no `## [x.y.z]` section for the version being released.
 - Contribution governance: issues without a `bug` or `enhancement` label are labeled automatically when their type can be determined (issues labeled `question`, `duplicate`, `invalid`, `wontfix`, or `no-type` are skipped), so CodeRabbit can plan them. Pull requests that conflict with the default branch are labeled, and their authors are notified in a comment. Stale issues and pull requests are labeled after 14 days without activity and closed 30 days later. PR governance now re-validates a human-authored, non-draft PR when a bot such as CodeRabbit edits its description, instead of skipping the check and reporting a pass, only maintainers with write access may use `None` instead of linking an issue, and a link to an issue that does not exist now fails the check.
 - Tinkerologie-Bot now posts one comment on pull requests that fail PR governance, listing every problem to fix, and updates it once they are fixed. PR governance runs from the default branch's workflow (`pull_request_target`), so a pull request cannot change its own check.
 - Update repository URLs and documentation references to tinkerologie organization.
-
-### Fixed
-
-- Prepared the issue #45 fix for release 1.0.0; detailed changes are recorded below.
 
 ## [1.0.0] - 2026-10-28
 

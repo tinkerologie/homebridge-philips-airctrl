@@ -37,6 +37,16 @@ describe('resolveModel', () => {
     expect(config.presetModes.sleep).toEqual({ D03102: 1, D0310C: 17 })
   })
 
+  it('resolves AC2889/50 to the Gen1 AC2889 profile with pwr 1/0 mapping', () => {
+    const config = resolveModel('AC2889/50')
+    expect(config).toBe(DEVICE_MODELS['AC2889'])
+    expect(config.apiGeneration).toBe(ApiGeneration.Gen1)
+    expect(powerValues(config.apiGeneration)).toEqual({ key: 'pwr', on: '1', off: '0' })
+    expect(config.quietObserve).toBe(false)
+    expect(config.initialStatusNudge).toBeUndefined()
+    expect(config.statusSilenceProbeMs).toBeUndefined()
+  })
+
   it('keeps AC4220 selects matching upstream minus the hardware-promoted lamp mode', () => {
     // Upstream: [NEW2_TIMER2, NEW2_LAMP_MODE, NEW2_PREFERRED_INDEX]. LAMP_MODE
     // moved to `lights` per hardware fact 1 (D03135 is the real light control),
